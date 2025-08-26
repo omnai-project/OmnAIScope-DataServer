@@ -12,6 +12,7 @@
         "boost-thread",
         "boost-filesystem",
         "boost-regex",
+        "boost-throw-exception",
         "openssl",
         "crow", 
         "protobuf"       

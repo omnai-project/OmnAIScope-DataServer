@@ -72,9 +72,9 @@ find_or_fetch_package(
 add_subdirectory(aglio)
 target_link_libraries(${PROJECT_NAME} PUBLIC aglio::aglio)
 
-find_package(Boost REQUIRED COMPONENTS system thread filesystem asio regex)
+find_package(Boost REQUIRED COMPONENTS system thread filesystem asio regex throw_exception)
 target_include_directories(${PROJECT_NAME} PRIVATE ${Boost_INCLUDE_DIRS})
-target_link_libraries(${PROJECT_NAME} PRIVATE Boost::asio Boost::system Boost::thread Boost::filesystem Boost::regex)
+target_link_libraries(${PROJECT_NAME} PRIVATE Boost::asio Boost::system Boost::thread Boost::filesystem Boost::regex Boost::throw_exception)
 
 find_package(OpenSSL REQUIRED)
 target_link_libraries(${PROJECT_NAME} PRIVATE OpenSSL::SSL OpenSSL::Crypto)
