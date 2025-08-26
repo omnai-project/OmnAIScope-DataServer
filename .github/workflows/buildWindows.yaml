@@ -1,0 +1,61 @@
+name: Build-Windows-Binary
+
+on:
+  push:
+
+permissions:
+  actions: read
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+
+    steps:
+      # --- SSH für private Submodules ---------------------------------
+      - name: Set up SSH for private submodules
+        shell: bash
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan github.com >> ~/.ssh/known_hosts
+
+      # --- Checkout inkl. Submodules ----------------------------------
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          ssh-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      # --- Build-Dependencies -----------------------------------------
+      - name: Install build dependencies (Ninja)
+        run: choco install -y ninja
+
+      # --- MSVC / Developer Command Prompt ----------------------------
+      - name: Set up MSVC (VS 2022, x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # --- Configure ---------------------------------------------------
+      - name: Configure (Release)
+        shell: bash
+        run: |
+          cmake -S . -B build -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DVCPKG_TARGET_TRIPLET=x64-windows \
+                -DCMAKE_TOOLCHAIN_FILE="${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake"
+
+      # --- Build -------------------------------------------------------
+      - name: Build
+        shell: bash
+        run: cmake --build build --parallel
+
+      # --- Artefakt hochladen -----------------------------------------
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OmnAIScope-DataServer-windows-${{ github.ref_name }}
+          path: |
+            build/OmnAIScope-DataServer.exe
+          if-no-files-found: error
