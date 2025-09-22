@@ -45,6 +45,7 @@ int main(int argc, char **argv) {
     int bufferSizeMB = -1;
     app.add_option("-b, --buffer-size", bufferSizeMB, "Set save-buffer size in MiB (10–1000)");
 
+
     if (argc <= 1) {// if no parameters are given
         std::cout << app.help() << std::endl;
         return 0;
@@ -102,7 +103,15 @@ int main(int argc, char **argv) {
             if(isJson) {
                 format = FormatType::JSON;
             }
-            auto measurement = std::make_shared<Measurement>(startUUID, filePath, 10000, format, destination);
+
+	    std::string out = filePath;
+    	    if (!out.empty() && !isBlank(out)) {
+        	out = ensureSavePath(out, format);
+    	    } else {
+        	out.clear();
+    	    }
+
+            auto measurement = std::make_shared<Measurement>(startUUID, out, 10000, format, destination);
             measurement->startLocal(controlWriter);
         }
     }

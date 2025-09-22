@@ -24,6 +24,22 @@
 #include <cstddef>
 #include <filesystem>
 #include <ctime>
+#include <regex>
+#include <cstdlib>
+#include <string>
+#if defined(_WIN32)
+  #define NOMINMAX
+  #include <windows.h>
+#else
+  #include <sys/stat.h>
+  #include <sys/types.h>
+  #include <unistd.h>
+  #if defined(__linux__)
+    #include <sys/syscall.h>
+    #include <linux/stat.h>
+  #endif
+#endif
+
 
 namespace fs = std::filesystem;
 
@@ -243,6 +259,203 @@ inline std::string asFinalFromTmp(const std::string& tmpPath, FormatType fmt) {
     auto pos = tmpPath.rfind(".tmp");
     std::string base = (pos == std::string::npos) ? tmpPath : tmpPath.substr(0, pos);
     return base + finalExtFor(fmt);
+}
+
+inline bool isBlank(const std::string& s) {
+    return std::all_of(s.begin(), s.end(),
+        [](unsigned char c){ return std::isspace(c) != 0; });
+}
+
+inline std::string ensureDir(const std::string& dir) {
+    fs::create_directories(dir); 		      // idempotent
+    return dir;
+}
+
+inline std::string ensureSavePath(const std::string& desiredRaw, FormatType fmt) {
+    ensureDir("Save");
+
+    const bool noName = desiredRaw.empty() || isBlank(desiredRaw);
+
+    if (noName || desiredRaw.back() == '/' || desiredRaw.back() == '\\') {
+        fs::path dir = noName ? fs::path("Save") : fs::path(desiredRaw);
+        fs::create_directories(dir);
+        fs::path full = dir / makeTimestampYYMMDD_HHMM(); 
+        return (full.string() + finalExtFor(fmt));    
+    }
+
+    fs::path p(desiredRaw);
+
+    if (!p.has_parent_path()) {
+        p = fs::path("Save") / p;
+    }
+
+    fs::create_directories(p.parent_path());
+
+    p.replace_extension(finalExtFor(fmt));
+
+    return p.string();
+}
+
+inline std::string humanSize(uintmax_t bytes) {
+    double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1) << mb;
+    std::string s = oss.str();
+    std::replace(s.begin(), s.end(), '.', ',');
+    return s + " MB";
+}
+
+inline std::tm local_tm(std::time_t t) {
+    std::tm tm{};
+#if defined(_WIN32)
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    return tm;
+}
+
+inline std::time_t to_time_t_fs(fs::file_time_type ftime) {
+    using namespace std::chrono;
+    auto sctp = time_point_cast<system_clock::duration>(
+        ftime - fs::file_time_type::clock::now() + system_clock::now()
+    );
+    return system_clock::to_time_t(sctp);
+}
+
+inline std::string humanCreated(std::time_t ts) {
+    auto now_t  = std::time(nullptr);
+    auto now_tm = local_tm(now_t);
+    auto tm     = local_tm(ts);
+
+    auto is_same_day = (now_tm.tm_year == tm.tm_year) &&
+                       (now_tm.tm_yday == tm.tm_yday);
+
+    if (is_same_day) {
+        std::ostringstream oss;
+        oss << "Today " << tm.tm_hour << ":" << std::setw(2) << std::setfill('0') << tm.tm_min;
+        return oss.str();
+    }
+
+    static const char* mon[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
+    std::ostringstream oss;
+    oss << tm.tm_mday << "." << mon[tm.tm_mon] << " " << (tm.tm_year + 1900);
+    return oss.str();
+}
+
+inline nlohmann::json listDirAsJson(const std::string& dir) {
+    nlohmann::json arr = nlohmann::json::array();
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return arr;
+
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file()) continue;
+
+        const auto p = entry.path();
+        const auto fname = p.filename().string();
+        const auto size  = static_cast<uintmax_t>(entry.file_size(ec));
+        if (ec) continue;
+
+        std::time_t t = to_time_t_fs(fs::last_write_time(p, ec));
+        if (ec) continue;
+
+        arr.push_back(nlohmann::json{
+            {"File",    fname},
+            {"Size",    humanSize(size)},
+            {"Created", humanCreated(t)}
+        });
+    }
+
+    return arr;
+}
+
+#if defined(_WIN32)
+inline std::time_t filetime_to_time_t(const FILETIME& ft) {
+    ULARGE_INTEGER ull;
+    ull.LowPart  = ft.dwLowDateTime;
+    ull.HighPart = ft.dwHighDateTime;
+
+    const unsigned long long WINDOWS_TICK = 10000000ULL;
+    const unsigned long long SEC_TO_UNIX_EPOCH = 11644473600ULL;
+    unsigned long long seconds = ull.QuadPart / WINDOWS_TICK;
+    if (seconds < SEC_TO_UNIX_EPOCH) return 0;
+    return static_cast<std::time_t>(seconds - SEC_TO_UNIX_EPOCH);
+}
+#endif
+
+inline std::optional<std::time_t> try_get_creation_time(const fs::path& p) {
+#if defined(_WIN32)
+    HANDLE h = CreateFileW(
+        p.wstring().c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr
+    );
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+
+    FILETIME c{}, a{}, m{};
+    BOOL ok = GetFileTime(h, &c, &a, &m);
+    CloseHandle(h);
+    if (!ok) return std::nullopt;
+    return filetime_to_time_t(c);
+
+#else
+  #if defined(__linux__)
+    struct statx sx{};
+    int rc = syscall(SYS_statx, AT_FDCWD, p.c_str(), AT_SYMLINK_NOFOLLOW, STATX_BTIME, &sx);
+    if (rc == 0 && (sx.stx_mask & STATX_BTIME)) {
+        return static_cast<std::time_t>(sx.stx_btime.tv_sec);
+    }
+  #endif
+    return std::nullopt;
+#endif
+}
+
+inline std::time_t best_created_or_modified(const fs::path& p) {
+    if (auto ct = try_get_creation_time(p)) return *ct;
+
+    std::error_code ec;
+    auto ft = fs::last_write_time(p, ec);
+    if (ec) return std::time_t{}; 
+
+    return to_time_t_fs(ft);
+}
+
+namespace {
+    inline std::string to_lower(std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(),
+                       [](unsigned char c){ return std::tolower(c); });
+        return s;
+    }
+
+    inline bool in_allowed_folder(const std::string& folder) {
+        return folder == "Save" || folder == "Record";
+    }
+
+    inline bool is_valid_filename(const std::string& name) {
+        static const std::regex re(R"(^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$)");
+        if (!std::regex_match(name, re)) return false;
+        fs::path p{name};
+        return p.has_filename() && p.parent_path().empty();
+    }
+
+    inline bool has_allowed_ext(const fs::path& p) {
+        auto e = to_lower(p.extension().string());
+        return (e == ".csv" || e == ".json" || e == ".dat");
+    }
+
+    inline crow::response json_error(int code, std::string msg) {
+        crow::response r{code, nlohmann::json({{"status","error"},{"error",std::move(msg)}}).dump()};
+        r.set_header("Content-Type", "application/json");
+        return r;
+    }
+
+    inline crow::response json_ok(nlohmann::json j) {
+        crow::response r{200, j.dump()};
+        r.set_header("Content-Type", "application/json");
+        return r;
+    }
 }
 
 // CLASSES/////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1538,7 +1751,9 @@ void saveMeasurement(Command &cmd, ControlWriter& ctrl, WSContext& wsCtx){
     wsCtx.currentMeasurement->format = cmd.saveMetaData.format; 
     wsCtx.currentMeasurement->samplingRate = cmd.saveMetaData.samplingRate; 
     wsCtx.currentMeasurement->uuids = cmd.saveMetaData.uuids; 
-    wsCtx.currentMeasurement->filePath = cmd.saveMetaData.filepath; 
+    std::string normalized = ensureSavePath(cmd.saveMetaData.filepath, cmd.saveMetaData.format);
+    wsCtx.currentMeasurement->filePath = normalized;
+    cmd.saveMetaData.filepath = normalized;
     ctrl.saveData(wsCtx);
 
     while(!saveDataQueue.empty()){
@@ -1637,7 +1852,7 @@ void workOnCommands(std::stop_token stop_token, ControlWriter &controlWriter ){
                 else saveMeasurement(cmd, controlWriter, wsCtx);
 	       	wsCtx.currentMeasurement.reset();
 		controlWriter.stopWriter();
-                cmd.conn->send_text(nlohmann::json{ {"type","file-ready"},{"url","/download/" + cmd.saveMetaData.filepath}}.dump());
+		cmd.conn->send_text(nlohmann::json{ {"type","file-ready"},{"url","/download/" + cmd.saveMetaData.filepath}}.dump());
                 break; 
             }
 	    case CmdType::RECORD:{
@@ -1690,7 +1905,7 @@ void StartWS(int &port, ControlWriter &controlWriter)
     cors
     .global()
     .origin("*")
-    .headers("Origin", "Content-Type", "Accept", "X-Custom-Header", "Authorization")
+    .headers("Origin", "Content-Type", "Accept", "X-Custom-Header")
     .methods("POST"_method, "GET"_method, "OPTIONS"_method)
     .max_age(600);
 
@@ -1732,22 +1947,124 @@ void StartWS(int &port, ControlWriter &controlWriter)
     });
 
     CROW_ROUTE(crowApp, "/download/<path>")
-    ([](const std::string& fname) {
- 	if (fname.find("..") != std::string::npos) return crow::response(400);
-        std::ifstream f(fname, std::ios::binary);
-        if (!f) return crow::response(404);
+	([](const std::string& fname) {
+    		if (fname.find("..") != std::string::npos) return crow::response(400);
 
-        std::string body{ std::istreambuf_iterator<char>(f),
-                        std::istreambuf_iterator<char>() };
+    		fs::path p = fs::path(fname).lexically_normal();
 
-        crow::response res;
-        res.code = 200;
-        res.set_header("Content-Type", "text/plain");
-	std::string base = std::filesystem::path(fname).filename().string();
-        res.set_header("Content-Disposition",
-                    "attachment; filename=\"" + base + "\"");
-        res.body = std::move(body);
-        return res;                                   
+    		if (p.is_absolute()) return crow::response(400);
+
+    		const std::string s = p.generic_string();
+    		auto allowed = (s.rfind("Save/",   0) == 0) || (s == "Save") ||
+                   	       (s.rfind("Record/", 0) == 0) || (s == "Record");
+    		if (!allowed) return crow::response(403);
+
+    		std::ifstream f(p, std::ios::binary);
+    		if (!f) return crow::response(404);
+
+    		std::string body{ std::istreambuf_iterator<char>(f),
+                      		  std::istreambuf_iterator<char>() };
+
+    		crow::response res;
+    		res.code = 200;
+    		res.set_header("Content-Type", "application/octet-stream");
+    		std::string base = p.filename().string();
+    		res.set_header("Content-Disposition", "attachment; filename=\"" + base + "\"");
+    		res.body = std::move(body);
+    		return res;
+    });
+
+    CROW_ROUTE(crowApp, "/show_measurements")
+	([]() {
+    		nlohmann::json out = nlohmann::json::array();
+
+    		nlohmann::json rec = nlohmann::json::object();
+    		rec["Record"] = listDirAsJson("Record");
+    		out.push_back(rec);
+
+    		nlohmann::json sav = nlohmann::json::object();
+    		sav["Save"] = listDirAsJson("Save");
+    		out.push_back(sav);
+
+    		return crow::response(out.dump());
+    });
+
+    CROW_ROUTE(crowApp, "/delete_measurements/<string>/<string>")
+    	.methods("DELETE"_method)
+    	([](const crow::request& req, const std::string& folder, const std::string& filename) {
+
+           	// Folder Whitelist
+        	if (!in_allowed_folder(folder)) {
+           		return json_error(400, "folder must be 'Save' or 'Record'");
+        	}
+
+        	// File name whitelist (no paths / no hidden files / fixed length)
+        	if (!is_valid_filename(filename)) {
+            		return json_error(400, "invalid filename");
+        	}
+
+        	// permitted extensions
+        	if (!has_allowed_ext(filename)) {
+            		return json_error(400, "invalid extension");
+        	}
+
+          	//  Existence and type check: Resolve paths securely and ensure that we delete in the folder
+        	std::error_code ec;
+        	fs::path base = fs::weakly_canonical(fs::path(folder), ec);
+        	if (ec) return json_error(500, "canonicalize base failed");
+
+        	fs::path target_rel = fs::path(filename);
+        	fs::path target     = fs::weakly_canonical(base / target_rel, ec);
+        	if (ec) return json_error(500, "canonicalize target failed");
+
+       		if (target.parent_path() != base) {
+            		return json_error(400, "target must be a file directly in the folder");
+        	}
+
+        	//  Existence and type check
+        	if (!fs::exists(target, ec) || !fs::is_regular_file(target, ec)) {
+            		nlohmann::json err = {
+                		{"status","error"},
+                		{"error","file not found"},
+                		{"path", (base / filename).generic_string()}
+            		};
+            		crow::response r{404, err.dump()};
+            		r.set_header("Content-Type", "application/json");
+            		return r;
+        	}
+
+        	// Secure Wipe
+        	#if defined(SECURE_DELETE)
+        	{
+            		std::ifstream in(target, std::ios::binary | std::ios::ate);
+            		if (!in) return json_error(500, "open for wipe failed");
+            		std::streamsize sz = in.tellg();
+            		in.close();
+
+            		std::vector<char> zeros(64 * 1024, 0);
+            		std::ofstream out(target, std::ios::binary | std::ios::in | std::ios::out);
+            		if (!out) return json_error(500, "open for wipe failed");
+
+            		std::streamsize written = 0;
+            		while (written < sz) {
+                		auto chunk = std::min<std::streamsize>(sz - written, (std::streamsize)zeros.size());
+                		out.write(zeros.data(), chunk);
+                		if (!out) return json_error(500, "wipe failed");
+                		written += chunk;
+            		}
+            		out.flush();
+            		out.close();
+        	}
+        	#endif
+
+        	// Delete
+        	fs::remove(target, ec);
+        	if (ec) return json_error(500, "delete failed");
+
+        	return json_ok({
+            		{"status","ok"},
+            		{"deleted", (base.filename() / fs::path(filename)).generic_string()}
+        	});
     });
 
     /**
